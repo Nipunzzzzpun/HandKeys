@@ -1,0 +1,5 @@
+# Keep this list small: mediapipe already brings numpy + its own OpenCV.
+PySide6-Essentials>=6.6
+mediapipe>=0.10.14
+pynput>=1.7
+cv2-enumerate-cameras>=1.1   # real camera names in Settings

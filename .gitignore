@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# downloaded on first run
+models/*.task
+models/*.part
+
+# build output
+build/
+dist/
+*.spec
+
+# editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# made by set_folder_icon.bat
+desktop.ini
