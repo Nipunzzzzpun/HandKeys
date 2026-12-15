@@ -55,12 +55,13 @@ def list_cameras(refresh=False):
 
 
 class Hand:
-    __slots__ = ("label", "pts", "score")
+    __slots__ = ("label", "pts", "score", "world")
 
-    def __init__(self, label, pts, score):
+    def __init__(self, label, pts, score, world=None):
         self.label = label      # "Left" / "Right"
         self.pts = pts          # 21 x (x, y, z), x/y normalized to the displayed image
         self.score = score
+        self.world = world      # 21 x (x, y, z) in metres around the hand (3D shape), or None
 
 
 class SurfaceTracker:
@@ -311,7 +312,11 @@ class VisionThread(QThread):
                         if res.handedness and i < len(res.handedness) and res.handedness[i]:
                             label = res.handedness[i][0].category_name
                             score = res.handedness[i][0].score
-                        hands.append(Hand(label, [(lm.x, lm.y, lm.z) for lm in lms], score))
+                        world = None
+                        wl = getattr(res, "hand_world_landmarks", None)
+                        if wl and i < len(wl):
+                            world = [(w.x, w.y, w.z) for w in wl[i]]
+                        hands.append(Hand(label, [(lm.x, lm.y, lm.z) for lm in lms], score, world))
                 except Exception as e:
                     self.status.emit("Tracking error: %s" % e)
 

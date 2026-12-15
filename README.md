@@ -17,6 +17,7 @@ HandKeys watches your hands through your webcam, draws a keyboard onto your desk
 - **Sticks to your desk.** The keyboard stays locked to the surface, so if you bump the camera or the desk it follows along. (You can turn this off.)
 - **Make your own layout.** Drag a keyboard, a trackpad or a numpad onto the camera view. Move, rotate (hold Shift to snap), stretch the corners to match a printed keyboard, delete them, whatever you like.
 - **Three ways to press keys:** tap, hold your finger on a key, or point and pinch.
+- **Better tracking.** After a 10-second calibration it can tell when your fingertip actually touches the desk, so you can hold keys and do combos like Shift+A.
 - **Trackpad.** Move the mouse with your index finger. Pinch to click, use two fingers to scroll.
 - **Any camera.** Pick your webcam by name, or use your phone as the camera (DroidCam, IP Webcam and similar apps). Just paste the stream URL.
 - **Lots of settings:** key sounds, mirroring, camera choice, sensitivity, always-on-top and more. Any setting you've changed gets a little reset button next to it.

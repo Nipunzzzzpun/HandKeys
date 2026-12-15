@@ -11,7 +11,7 @@ from .config import DEFAULTS
 from .engine import Engine, KeyOutput, State
 from .layouts import DEFAULT_WIDTH, LAYOUTS, Element, default_rect, paint_layout
 from .settings_ui import SettingsPanel, styled_menu
-from .system import Sound, set_no_activate, set_topmost
+from .system import Sound, reassert_topmost, set_no_activate, set_topmost
 from .theme import BLUE, BLUE_LIGHT, CARD, GREY, INK, WHITE, lerp, lerp_color, white
 from .vision import HAND_CONNECTIONS, VisionThread
 
@@ -137,6 +137,7 @@ class MainWindow(QWidget):
         self._win_anim = None
         self.warp = None          # surface tracking: anchor frame -> current frame
         self.anchor_epoch = 0
+        self.calib = None         # touch calibration in progress
 
         self.sound = Sound()
         self.sound.load(cfg["sound_file"], cfg["volume"])
@@ -169,6 +170,11 @@ class MainWindow(QWidget):
 
         cfg.changed.connect(self._on_cfg)
         self.setWindowOpacity(0.0)
+        # keep "always on top" alive even if another app or a window update knocks it down
+        self._top_timer = QTimer(self)
+        self._top_timer.setInterval(1500)
+        self._top_timer.timeout.connect(lambda: self.cfg["on_top"] and reassert_topmost(self, True))
+        self._top_timer.start()
 
     # ================================================================ setup helpers
     def _screen_rect(self):
@@ -206,6 +212,7 @@ class MainWindow(QWidget):
         self._apply_focus_mode()
         if self.cfg["on_top"]:
             set_topmost(self, True)
+            self._apply_focus_mode()
         self.tw.to("win_op", 1.0, 380, QEasingCurve.OutCubic, start=0.0)
         self.start_vision()
 
@@ -273,7 +280,10 @@ class MainWindow(QWidget):
         self.engine.aspect = self.cam_w / self.cam_h
         scr = self._screen_rect()
         self.engine.screen = (scr.width(), scr.height())
-        self.state = self.engine.update(hands, now, typing_enabled=(self.page == KB and not self.drag))
+        typing = self.page == KB and not self.drag and self.calib is None
+        self.state = self.engine.update(hands, now, typing_enabled=typing)
+        if self.calib is not None:
+            self._calib_step(now)
         for ev in self.state.events:
             self.flash[ev] = now
         if self.page == SET:
@@ -347,6 +357,8 @@ class MainWindow(QWidget):
         tw.to("right_vis", 0.0 if page == SET else 1.0, 440, QEasingCurve.InOutCubic)
         tw.to("cam_dim", 0.55 if page == ED else 0.0, 420)
         self._apply_focus_mode()
+        if page != KB:
+            self.engine.release_all()
         if page == SET:
             self.settings.raise_()
 
@@ -389,8 +401,11 @@ class MainWindow(QWidget):
             self.sound.play()
         elif key == "on_top":
             set_topmost(self, v)
+            self._apply_focus_mode()     # the native window was recreated: re-apply no-focus mode
         elif key == "no_focus":
             self._apply_focus_mode()
+        elif key == "better_tracking" and not v:
+            self.engine.release_all()
         elif key == "anim_speed":
             self.tw.speed = v
         elif key == "window_size":
@@ -408,11 +423,90 @@ class MainWindow(QWidget):
             self._load_elements()
             for el in self.elements:
                 self.tw.to("el:" + el.id, 1.0, 400, start=0.0)
+        elif action == "calibrate":
+            self.go(KB)
+            self.engine.release_all()
+            self.calib = {"phase": 0, "t0": time.perf_counter() + 0.5, "hover": {}, "touch": {}}
         elif action == "startup_toggled":
             p = self.pos()
             self.cfg.set("startup_x", p.x())
             self.cfg.set("startup_y", p.y())
             self.settings.set_xy(p.x(), p.y())
+
+    # ================================================================ touch calibration
+    CALIB = [("hover", "Hold your fingers just ABOVE the keys", 2.2, False),
+             ("hover", "Keep them hovering…", 1.6, True),
+             ("touch", "Now REST your fingertips on the keys", 2.2, False),
+             ("touch", "Keep them touching…", 1.6, True)]
+
+    def _calib_step(self, now):
+        c = self.calib
+        if c["phase"] >= len(self.CALIB):
+            if now - c["t0"] > 1.6:
+                self.calib = None
+            return
+        kind, _, length, capture = self.CALIB[c["phase"]]
+        if capture and now >= c["t0"]:
+            for key, d in self.engine.last_d.items():
+                if any(h.label == key[0] for h in self.hands):
+                    c[kind].setdefault("%s:%s" % key, []).append(d)
+        if now - c["t0"] >= length:
+            c["phase"] += 1
+            c["t0"] = now
+            if c["phase"] == len(self.CALIB):
+                self._calib_finish()
+
+    def _calib_finish(self):
+        c = self.calib
+        med = lambda xs: sorted(xs)[len(xs) // 2]
+        cal, pooled = {}, {}
+        for key, hov in c["hover"].items():
+            tch = c["touch"].get(key, [])
+            if len(hov) >= 5 and len(tch) >= 5:
+                h, t = med(hov), med(tch)
+                if abs(t - h) > 0.02:      # finger actually moved between hover and touch
+                    cal[key] = [h, t]
+                    pooled.setdefault(key.split(":")[1], []).append((h, t))
+        for finger, pairs in pooled.items():
+            cal["*:" + finger] = [sum(p[0] for p in pairs) / len(pairs), sum(p[1] for p in pairs) / len(pairs)]
+        if cal:
+            self.cfg.set("touch_cal", cal)
+            if not self.cfg["better_tracking"]:
+                self.cfg.set("better_tracking", True)
+            c["result"] = "Calibrated! Better tracking is on."
+        else:
+            c["result"] = "Couldn't see your fingers move. Try again with your hands in view."
+
+    def _paint_calib(self, p, r):
+        c = self.calib
+        s = self.g.s
+        now = time.perf_counter()
+        p.save()
+        p.setOpacity(1.0)
+        path = QPainterPath()
+        path.addRoundedRect(r, 50 * s, 50 * s)
+        p.fillPath(path, QColor(17, 17, 40, 120))
+        if c["phase"] >= len(self.CALIB):
+            text, prog = c.get("result", ""), 1.0
+        else:
+            _, text, length, capture = self.CALIB[c["phase"]]
+            prog = max(0.0, min(1.0, (now - c["t0"]) / length))
+        p.setPen(WHITE)
+        p.setFont(theme.font(26 * s))
+        p.drawText(QRectF(r.x(), r.y() + r.height() * 0.30, r.width(), 50 * s), Qt.AlignCenter, text)
+        # progress ring + step dots
+        ctr = QPointF(r.center().x(), r.y() + r.height() * 0.62)
+        rad = 34 * s
+        p.setPen(QPen(white(0.25), 6 * s))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(ctr, rad, rad)
+        p.setPen(QPen(WHITE, 6 * s, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(QRectF(ctr.x() - rad, ctr.y() - rad, rad * 2, rad * 2), 90 * 16, int(-prog * 360 * 16))
+        for i in range(len(self.CALIB)):
+            p.setPen(Qt.NoPen)
+            p.setBrush(WHITE if i <= c["phase"] else white(0.3))
+            p.drawEllipse(QPointF(ctr.x() + (i - 1.5) * 18 * s, ctr.y() + rad + 26 * s), 4 * s, 4 * s)
+        p.restore()
 
     # ================================================================ coordinates
     def _norm(self, pos):
@@ -848,6 +942,19 @@ class MainWindow(QWidget):
             self._paint_handles(p, handles)
         if self.cfg["skeleton"]:
             self._paint_hands(p, r, content)
+        for nx, ny in self.state.contacts:   # fingertips touching the surface
+            p.setOpacity(content)
+            p.setPen(QPen(WHITE, 2.5 * s))
+            p.setBrush(BLUE)
+            p.drawEllipse(QPointF(r.x() + nx * r.width(), r.y() + ny * r.height()), 9 * s, 9 * s)
+        p.setOpacity(1.0)
+        if self.cfg["better_tracking"] and not self.cfg["touch_cal"] and self.calib is None and self.page == KB:
+            p.setPen(QColor(60, 70, 130))
+            p.setFont(theme.font(15 * s))
+            p.drawText(QRectF(r.x(), r.y() + 14 * s, r.width(), 26 * s), Qt.AlignCenter,
+                       "Better tracking needs calibrating: Settings → Touch → Calibrate")
+        if self.calib is not None:
+            self._paint_calib(p, r)
         p.restore()
         ed = tw.get("op1") * mw
         if ed > 0.01:

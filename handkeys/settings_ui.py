@@ -501,10 +501,18 @@ PAGES = [
         ("slider", "repeat_ms", "Key repeat delay", 300, 2000, _ms, 50),
         ("slider", "trackpad_speed", "Trackpad speed", 0.3, 3.0, lambda v: "%.1fx" % v, 0.1),
     ]),
+    ("Touch", [
+        ("toggle", "better_tracking", "Better tracking"),
+        ("note", "Detects when a fingertip actually touches the desk, so keys go down on touch and up "
+                 "when you lift (hold keys, press combos like Shift+A). Calibrate once so it learns your hands."),
+        ("button", "calibrate", "Calibrate touch"),
+        ("slider", "touch_sens", "Touch sensitivity", 0.0, 1.0, _pct, 0.05),
+    ]),
     ("Window", [
         ("toggle", "send_keys", "Send keys to other apps"),
         ("toggle", "no_focus", "Don't steal focus while typing"),
         ("toggle", "on_top", "Always on top"),
+        ("toggle", "splash", "Startup animation"),
         ("slider", "anim_speed", "Animation speed", 0.5, 2.0, lambda v: "%.2gx" % v, 0.05),
     ]),
     ("Editor", [
@@ -661,6 +669,14 @@ class SettingsPanel(QWidget):
                 self.controls[key] = sl
                 self._add_reset(pg, key, [key], rx, y + 19 * s, s, mult)
                 y += 54 * s + gap
+            elif kind == "note":
+                lab = QLabel(row[1], pg)
+                lab.setWordWrap(True)
+                lab.setStyleSheet("color: rgba(255,255,255,200); font-family:'%s'; font-size:%dpx; background:transparent;"
+                                  % (theme.FONT_UI, max(9, int(15 * s))))
+                lab.setGeometry(int(x0 + 4 * s), int(y), int(528 * s), int(66 * s))
+                lab.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+                y += 66 * s + gap
             elif kind == "button":
                 b = PillButton(s, row[2], 260, parent=pg)
                 b.move(int(x0), int(y))

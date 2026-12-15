@@ -30,6 +30,9 @@ DEFAULTS = {
     "tap_axis": "vertical",     # vertical (camera in front) | depth (camera above)
     "repeat_ms": 900,
     "trackpad_speed": 1.0,
+    "better_tracking": False,   # detect real finger contact (needs calibration)
+    "touch_sens": 0.5,
+    "touch_cal": {},            # "Right:index" -> [hover value, touch value]
     # window / output
     "send_keys": True,
     "no_focus": True,
@@ -38,6 +41,7 @@ DEFAULTS = {
     "element_opacity": 0.9,
     "snap_angle": 15,           # degrees, used while holding Shift when rotating
     "anim_speed": 1.0,
+    "splash": True,             # dramatic startup animation
     "window_size": 0.55,         # fraction of the largest size that fits the screen
     "show_reset_icons": True,   # little "reset to default" button next to changed settings
     # remembered state

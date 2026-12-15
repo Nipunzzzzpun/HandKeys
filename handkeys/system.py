@@ -36,15 +36,27 @@ def set_no_activate(widget, on: bool):
 
 
 def set_topmost(widget, on: bool):
-    if IS_WIN:
-        hwnd = int(widget.winId())
-        HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
-        flags = 0x0001 | 0x0002 | 0x0010  # NOSIZE | NOMOVE | NOACTIVATE
-        _user32.SetWindowPos(hwnd, HWND_TOPMOST if on else HWND_NOTOPMOST, 0, 0, 0, 0, flags)
-    else:
-        from PySide6.QtCore import Qt
-        widget.setWindowFlag(Qt.WindowStaysOnTopHint, on)
-        widget.show()
+    """Always on top. Uses Qt's own flag (so Qt keeps it when it updates the window) plus the
+    Windows call to push it above everything right now."""
+    from PySide6.QtCore import Qt
+    if bool(widget.windowFlags() & Qt.WindowStaysOnTopHint) != on:
+        geo = widget.geometry()
+        visible = widget.isVisible()
+        widget.setWindowFlag(Qt.WindowStaysOnTopHint, on)   # recreates the native window
+        widget.setGeometry(geo)
+        if visible:
+            widget.show()
+    reassert_topmost(widget, on)
+
+
+def reassert_topmost(widget, on=True):
+    """Cheap: re-push the window to the top of the z-order (other apps can knock it down)."""
+    if not IS_WIN or not widget.isVisible():
+        return
+    hwnd = int(widget.winId())
+    HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
+    flags = 0x0001 | 0x0002 | 0x0010  # NOSIZE | NOMOVE | NOACTIVATE
+    _user32.SetWindowPos(hwnd, HWND_TOPMOST if on else HWND_NOTOPMOST, 0, 0, 0, 0, flags)
 
 
 class Sound:
