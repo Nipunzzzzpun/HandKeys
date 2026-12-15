@@ -82,6 +82,8 @@ class Toggle(QWidget):
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        if not self.isEnabled():
+            p.setOpacity(0.4)
         w, h = self.width(), self.height()
         t = self.knob.v
         p.setPen(Qt.NoPen)
@@ -411,6 +413,10 @@ class Pager(QWidget):
         self.setFixedSize(int((22 + 20 * count + 78) * s), int(42 * s))
         self.dot = _Anim(self, float(index), 320)
 
+    def mousePressEvent(self, e):
+        e.accept()                       # clicking the dots/arrows never starts a page swipe
+        self._press_x = e.position().x()
+
     def set_index(self, i):
         i = max(0, min(self.count - 1, i))
         if i != self.index:
@@ -421,6 +427,8 @@ class Pager(QWidget):
     def mouseReleaseEvent(self, e):
         x = e.position().x()
         s = self.s
+        if abs(x - getattr(self, "_press_x", x)) > 8 * s or not self.rect().contains(e.position().toPoint()):
+            return                       # that was a drag, not a click
         dots_end = 22 * s + 20 * s * self.count
         if x < dots_end:
             self.set_index(int((x - 12 * s) // (20 * s)))
@@ -502,11 +510,13 @@ PAGES = [
         ("slider", "trackpad_speed", "Trackpad speed", 0.3, 3.0, lambda v: "%.1fx" % v, 0.1),
     ]),
     ("Touch", [
-        ("toggle", "better_tracking", "Better tracking"),
+        ("toggle", "better_tracking", "Better Tracking"),
+        ("toggle", "touch_only", "Use only Better Tracking"),
         ("note", "Detects when a fingertip actually touches the desk, so keys go down on touch and up "
                  "when you lift (hold keys, press combos like Shift+A). Calibrate once so it learns your hands."),
         ("button", "calibrate", "Calibrate touch"),
         ("slider", "touch_sens", "Touch sensitivity", 0.0, 1.0, _pct, 0.05),
+        ("slider", "trackpad_smoothing", "Trackpad smoothing", 0.0, 1.0, _pct, 0.05),
     ]),
     ("Window", [
         ("toggle", "send_keys", "Send keys to other apps"),
@@ -548,6 +558,7 @@ class SettingsPanel(QWidget):
         self.pages = []
         self.controls = {}
         self.resets = {}       # key -> (ResetIcon, [config keys])
+        self.labels = {}       # key -> its label (to grey out)
         self._anims = []
         self._swipe = None     # page swiping state
         cfg.changed.connect(self._on_cfg)
@@ -570,7 +581,7 @@ class SettingsPanel(QWidget):
                 c.hide()
                 c.deleteLater()
         self.info_label = None
-        self.pages, self.controls, self.resets = [], {}, {}
+        self.pages, self.controls, self.resets, self.labels = [], {}, {}, {}
         mult = 1.0 / max(0.25, self.cfg["anim_speed"])
         for title, rows in PAGES:
             pg = QWidget(self)
@@ -578,12 +589,13 @@ class SettingsPanel(QWidget):
             self._build_page(pg, rows, s, mult)
             for child in pg.findChildren(QWidget):
                 # buttons/toggles/dropdowns/labels can start a swipe; sliders and text boxes can't
-                if not isinstance(child, (Slider, QLineEdit, XYField, TextField)):
+                if not isinstance(child, (Slider, QLineEdit, XYField, TextField)) and not child.property("no_swipe"):
                     child.installEventFilter(self)
             pg.move(0 if len(self.pages) == self.page else size.width() * 2, 0)
             pg.show()
             self.pages.append(pg)
         self._refresh_resets(instant=True)
+        self._refresh_enabled()
         self.pager = Pager(s, len(PAGES), self.page, self)
         self.pager.move(int(46 * s), int(size.height() - 84 * s))
         self.pager.changed.connect(self._go)
@@ -631,8 +643,10 @@ class SettingsPanel(QWidget):
                 t.anim_mult = mult
                 t.move(int(x0), int(y + 7 * s))
                 t.toggled.connect(lambda v, k=key: self._set(k, v))
-                self._label(pg, text, s, x0 + t.width() + 32 * s, y, 60 * s).resize(int(rx - x0 - t.width() - 36 * s), int(60 * s))
+                lab = self._label(pg, text, s, x0 + t.width() + 32 * s, y, 60 * s)
+                lab.resize(int(rx - x0 - t.width() - 36 * s), int(60 * s))
                 self.controls[key] = t
+                self.labels[key] = lab
                 self._add_reset(pg, key, [key], rx, y + 30 * s, s, mult)
                 y += 60 * s + gap
             elif kind == "xy":
@@ -662,7 +676,8 @@ class SettingsPanel(QWidget):
                 y += 52 * s + gap
             elif kind == "slider":
                 key, text, lo, hi, fmt, step = row[1:]
-                self._label(pg, text, s, x0 + 6 * s, y, 40 * s)
+                lab = self._label(pg, text, s, x0 + 6 * s, y, 40 * s)
+                lab.setProperty("no_swipe", True)   # the whole slider row is for sliding, not swiping
                 sl = Slider(s, lo, hi, cfg[key], fmt, step, parent=pg)
                 sl.move(int(x0 + 528 * s - sl.width()), int(y + 2 * s))
                 sl.valueChanged.connect(lambda v, k=key: self._set(k, v))
@@ -716,6 +731,8 @@ class SettingsPanel(QWidget):
         try:
             if c is not None and hasattr(c, "set_value"):
                 c.set_value(self.cfg[key])
+            if key == "better_tracking":
+                self._refresh_enabled()
             if key == "camera_index" and "camera_url" in self.controls:
                 self.controls["camera_url"].setEnabled(self.cfg[key] == "url")
             if key in ("startup_x", "startup_y") and "xy" in self.controls:
@@ -723,6 +740,20 @@ class SettingsPanel(QWidget):
             self._refresh_resets()
         except RuntimeError:   # widgets being rebuilt
             pass
+
+    # settings that only matter when another one is on: greyed out otherwise
+    DEPENDS = {"touch_only": "better_tracking"}
+
+    def _refresh_enabled(self):
+        for key, parent in self.DEPENDS.items():
+            on = bool(self.cfg[parent])
+            c, lab = self.controls.get(key), self.labels.get(key)
+            if c is not None:
+                c.setEnabled(on)
+                c.update()
+            if lab is not None:
+                lab.setStyleSheet("color: rgba(255,255,255,%d); font-family:'%s'; font-size:%dpx; background:transparent;"
+                                  % (255 if on else 110, theme.FONT_UI, max(9, int(22 * self.s))))
 
     def _refresh_resets(self, instant=False):
         show = bool(self.cfg["show_reset_icons"])
@@ -770,8 +801,14 @@ class SettingsPanel(QWidget):
         return False
 
     def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self._swipe_press(e.globalPosition())
+        if e.button() != Qt.LeftButton:
+            return
+        w = self.childAt(e.position().toPoint())
+        while w is not None and w is not self:
+            if w.property("no_swipe") or isinstance(w, (Slider, Pager)):
+                return                   # slider rows and the page dots never swipe
+            w = w.parentWidget()
+        self._swipe_press(e.globalPosition())
 
     def mouseMoveEvent(self, e):
         if self._swipe is not None:

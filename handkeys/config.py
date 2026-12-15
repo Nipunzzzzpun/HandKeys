@@ -30,9 +30,12 @@ DEFAULTS = {
     "tap_axis": "vertical",     # vertical (camera in front) | depth (camera above)
     "repeat_ms": 900,
     "trackpad_speed": 1.0,
+    "trackpad_smoothing": 0.5,  # 0 = raw, 1 = very smooth (One Euro filter)
     "better_tracking": False,   # detect real finger contact (needs calibration)
+    "touch_only": True,         # with better tracking: only a real touch presses (no hover/tap/pinch)
     "touch_sens": 0.5,
     "touch_cal": {},            # "Right:index" -> [hover value, touch value]
+    "touch_plane": None,        # desk plane from calibration: {"c": point, "n": normal, "h": hover height}
     # window / output
     "send_keys": True,
     "no_focus": True,

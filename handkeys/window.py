@@ -138,6 +138,7 @@ class MainWindow(QWidget):
         self.warp = None          # surface tracking: anchor frame -> current frame
         self.anchor_epoch = 0
         self.calib = None         # touch calibration in progress
+        self.selected = None      # id of the element selected in the editor (shows its toolbar)
 
         self.sound = Sound()
         self.sound.load(cfg["sound_file"], cfg["volume"])
@@ -215,7 +216,8 @@ class MainWindow(QWidget):
             set_topmost(self, True)
             self._apply_focus_mode()
         self.tw.to("win_op", 1.0, 380, QEasingCurve.OutCubic, start=0.0)
-        self.start_vision()
+        if self.vision is None:          # the splash screen may have started the camera already
+            self.start_vision()
 
     # ================================================================ camera
     def bake_anchor(self):
@@ -448,9 +450,14 @@ class MainWindow(QWidget):
             return
         kind, _, length, capture = self.CALIB[c["phase"]]
         if capture and now >= c["t0"]:
+            labels = {h.label for h in self.hands}
             for key, d in self.engine.last_d.items():
-                if any(h.label == key[0] for h in self.hands):
+                if key[0] in labels:
                     c[kind].setdefault("%s:%s" % key, []).append(d)
+            for key, p3 in self.engine.last_tip3d.items():
+                if key[0] in labels and key[1] != "thumb":
+                    c.setdefault(kind + "_3d", []).append(p3)
+            self.engine.last_tip3d.clear()
         if now - c["t0"] >= length:
             c["phase"] += 1
             c["t0"] = now
@@ -470,6 +477,8 @@ class MainWindow(QWidget):
                     pooled.setdefault(key.split(":")[1], []).append((h, t))
         for finger, pairs in pooled.items():
             cal["*:" + finger] = [sum(p[0] for p in pairs) / len(pairs), sum(p[1] for p in pairs) / len(pairs)]
+        plane = self._fit_desk_plane(c.get("hover_3d", []), c.get("touch_3d", []))
+        self.cfg.set("touch_plane", plane)
         if cal:
             self.cfg.set("touch_cal", cal)
             if not self.cfg["better_tracking"]:
@@ -477,6 +486,30 @@ class MainWindow(QWidget):
             c["result"] = "Calibrated! Better tracking is on."
         else:
             c["result"] = "Couldn't see your fingers move. Try again with your hands in view."
+
+    @staticmethod
+    def _fit_desk_plane(hover, touch):
+        """Desk plane from calibration: the fingertips while touching lie on it, and the
+        hover position sits above it, which tells us which way is 'up'."""
+        if len(hover) < 10 or len(touch) < 10:
+            return None
+        import numpy as np
+        H, T = np.array(hover), np.array(touch)
+        ch, ct = np.median(H, axis=0), np.median(T, axis=0)
+        up = ch - ct
+        h = float(np.linalg.norm(up))
+        if h < 0.003:                     # hovered too close to the desk to learn anything
+            return None
+        n = up / h
+        # the touching fingertips are spread along the desk: remove that direction from 'up'
+        _, _, vt = np.linalg.svd(T - T.mean(axis=0), full_matrices=False)
+        along = vt[0]
+        n = n - np.dot(n, along) * along
+        n /= (np.linalg.norm(n) or 1.0)
+        h = float(np.dot(ch - ct, n))
+        if h < 0.003:
+            return None
+        return {"c": [float(v) for v in ct], "n": [float(v) for v in n], "h": h}
 
     def _paint_calib(self, p, r):
         c = self.calib
@@ -560,6 +593,8 @@ class MainWindow(QWidget):
                         return ("corner", el, i)
             if self.page == ED:
                 for el in reversed(self.elements):
+                    if el.id != self.selected:
+                        continue
                     pill, move, rot = self._toolbar_rects(el)
                     if rot.contains(pos):
                         return ("rot", el)
@@ -574,6 +609,8 @@ class MainWindow(QWidget):
             return ("main",)
         if self.page == ED:   # toolbars may stick out above the main box
             for el in reversed(self.elements):
+                if el.id != self.selected:
+                    continue
                 pill, move, rot = self._toolbar_rects(el)
                 if rot.contains(pos):
                     return ("rot", el)
@@ -630,8 +667,14 @@ class MainWindow(QWidget):
             self.setCursor(Qt.ClosedHandCursor)
         elif kind == "corner":
             self.drag = {"type": "corner", "el": hit[1], "i": hit[2]}
+            if self.page == ED:
+                self._select(hit[1])
             self.setCursor(Qt.ClosedHandCursor)
+        elif kind == "main":
+            if self.page == ED:
+                self._select(None)       # click on empty space: deselect
         elif kind in ("move", "body"):
+            self._select(hit[1])
             self.drag = {"type": "move", "el": hit[1], "last": self._norm(pos)}
             self._bring_front(hit[1])
             self.setCursor(Qt.ClosedHandCursor)
@@ -728,6 +771,7 @@ class MainWindow(QWidget):
                 el.set_view_quad(q)
                 self.elements.append(el)
                 self.tw.set("el:" + el.id, 1.0)
+                self._select(el)
                 self.drag = None
                 self.tw.set("morph", 0.0)
                 self._save_elements()
@@ -799,12 +843,24 @@ class MainWindow(QWidget):
         elif name == "close":
             self.tw.to("win_op", 0.0, 220, QEasingCurve.InCubic, done=self.close)
 
+    def _select(self, el):
+        new = el.id if el is not None else None
+        if new == self.selected:
+            return
+        if self.selected:
+            self.tw.to("sel:" + self.selected, 0.0, 180, QEasingCurve.OutCubic)
+        self.selected = new
+        if new:
+            self.tw.to("sel:" + new, 1.0, 320, QEasingCurve.OutBack)
+
     def _bring_front(self, el):
         if self.elements and self.elements[-1] is not el:
             self.elements.remove(el)
             self.elements.append(el)
 
     def _delete(self, el):
+        if self.selected == el.id:
+            self._select(None)
         def remove():
             if el in self.elements:
                 self.elements.remove(el)
@@ -943,6 +999,17 @@ class MainWindow(QWidget):
             self._paint_handles(p, handles)
         if self.cfg["skeleton"]:
             self._paint_hands(p, r, content)
+        for nx, ny, close in self.state.meters:   # touch meter: ring fills as the finger nears the desk
+            if close <= 0.02:
+                continue
+            c = QPointF(r.x() + nx * r.width(), r.y() + ny * r.height())
+            rad = 13 * s
+            p.setOpacity(content)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(white(0.55), 3 * s))
+            p.drawEllipse(c, rad, rad)
+            p.setPen(QPen(BLUE, 3.5 * s, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(QRectF(c.x() - rad, c.y() - rad, rad * 2, rad * 2), 90 * 16, int(-close * 360 * 16))
         for nx, ny in self.state.contacts:   # fingertips touching the surface
             p.setOpacity(content)
             p.setPen(QPen(WHITE, 2.5 * s))
@@ -953,7 +1020,8 @@ class MainWindow(QWidget):
             p.setPen(QColor(60, 70, 130))
             p.setFont(theme.font(15 * s))
             p.drawText(QRectF(r.x(), r.y() + 14 * s, r.width(), 26 * s), Qt.AlignCenter,
-                       "Better tracking needs calibrating: Settings → Touch → Calibrate")
+                       "Better tracking needs calibrating: Settings → Touch → Calibrate"
+                       + (" (keys won't press until then)" if self.cfg["touch_only"] else ""))
         if self.calib is not None:
             self._paint_calib(p, r)
         p.restore()
@@ -1035,9 +1103,19 @@ class MainWindow(QWidget):
     def _paint_toolbars(self, p, op):
         s = self.g.s
         for el in self.elements:
+            a = self.tw.get("sel:" + el.id, 0.0)
+            if a <= 0.01:
+                continue
             k = self.tw.get("el:" + el.id, 1.0)
             pill, move, rot = self._toolbar_rects(el)
-            p.setOpacity(op * k)
+            p.save()
+            # pop in from the element's top-right corner
+            ax, ay = move.right(), move.bottom()
+            sc = 0.7 + 0.3 * a
+            p.translate(ax, ay + (1 - a) * 10 * self.g.t)
+            p.scale(sc, sc)
+            p.translate(-ax, -ay)
+            p.setOpacity(op * k * min(1.0, a))
             p.setPen(Qt.NoPen)
             for rr, name in ((pill, "pill"), (move, "move"), (rot, "rot")):
                 if name == "pill":
@@ -1054,6 +1132,7 @@ class MainWindow(QWidget):
             rotating = self.drag and self.drag.get("type") == "rotate" and self.drag["el"] is el
             theme.draw_icon(p, "rotate_right", rot.center().x(), cy,
                             24 * t * (1 + 0.15 * max(self.tw.get("hov:rot:" + el.id), 1.0 if rotating else 0.0)), WHITE)
+            p.restore()
         d = self.drag
         if d and d.get("type") == "rotate":
             # angle bubble next to the cursor
@@ -1155,10 +1234,23 @@ class MainWindow(QWidget):
         st = self.state
         x0, w = r.x() + 24 * s, r.width() - 48 * s
         label = st.label or "–"
-        size = 190 if len(label) == 1 else (80 if len(label) <= 3 else 60)
-        p.setPen(INK)
-        p.setFont(theme.font(size * s))
-        p.drawText(QRectF(r.x(), r.y() + 18 * s, r.width(), 230 * s), Qt.AlignCenter, label)
+        # biggest size that fits: one letter is huge, combos like "Shift + A" shrink to fit
+        size = 190 * s
+        avail = r.width() - 36 * s
+        f = theme.font(size)
+        from PySide6.QtGui import QFontMetricsF
+        wtxt = QFontMetricsF(f).horizontalAdvance(label)
+        if wtxt > avail:
+            size = max(26 * s, size * avail / wtxt)
+            f = theme.font(size)
+        # black = actually pressed, light grey = just hovering over that key
+        p.setPen(INK if (st.pressed or not st.label) else QColor("#C3C8DA"))
+        p.setFont(f)
+        p.drawText(QRectF(r.x(), r.y() + 18 * s, r.width(), 230 * s), Qt.AlignCenter | Qt.TextWordWrap, label)
+        if st.label and not st.pressed:
+            p.setPen(QColor("#9AA0B8"))
+            p.setFont(theme.font(13 * s))
+            p.drawText(QRectF(r.x(), r.y() + 214 * s, r.width(), 22 * s), Qt.AlignCenter, "hovering")
         y = r.y() + 262 * s
         p.setPen(QPen(GREY, 6 * s, Qt.SolidLine, Qt.RoundCap))
         p.drawLine(QPointF(x0, y), QPointF(x0 + w, y))
@@ -1180,10 +1272,10 @@ class MainWindow(QWidget):
         mh = w * lay.h / lay.w
         mini = QRectF(x0, r.bottom() - 30 * s - mh, w, mh)
         hl = {}
-        if st.focus:
-            el = next((e for e in self.elements if e.id == st.focus[0]), None)
+        for eid, ki in (st.keys or ([st.focus] if st.focus else [])):
+            el = next((e for e in self.elements if e.id == eid), None)
             if el is not None and el.kind == "keyboard":
-                hl[st.focus[1]] = 1.0
+                hl[ki] = 1.0
         latched = frozenset(self.engine.latched | ({"caps"} if self.engine.caps else set()))
         p.save()
         p.translate(mini.topLeft())

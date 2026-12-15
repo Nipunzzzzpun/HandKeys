@@ -49,32 +49,65 @@ def main():
 
     from handkeys.splash import Splash
     splash = Splash(cfg["anim_speed"])
+    splash.cancelled.connect(lambda: os._exit(0))   # X on the splash: quit right away
     splash.show()
 
-    # load the heavy stuff (OpenCV, MediaPipe, ...) while the intro plays
+    # load the heavy stuff while the intro plays; the bar shows real progress
     loaded = threading.Event()
+    steps = [
+        ("Loading OpenCV", "cv2", 0.20),
+        ("Loading NumPy", "numpy", 0.27),
+        ("Loading MediaPipe", "mediapipe.tasks.python.vision", 0.50),
+        ("Loading keyboard control", "pynput", 0.55),
+        ("Loading interface", "handkeys.window", 0.60),
+    ]
 
     def preload():
-        try:
-            import handkeys.window  # noqa: F401  (pulls in cv2, numpy, pynput)
-            from mediapipe.tasks.python import vision  # noqa: F401
-        except Exception:
-            pass
+        import importlib
+        for text, module, frac in steps:
+            splash.set_progress(text, splash.target)
+            try:
+                importlib.import_module(module)
+            except Exception:
+                pass
+            splash.set_progress(text, frac)
         loaded.set()
 
     threading.Thread(target=preload, daemon=True).start()
     state = {}
 
-    def check():
-        if "win" in state or not loaded.is_set() or not splash._intro_sent:
-            return
-        poll.stop()
+    def done(status="Ready"):
+        if "done" not in state:
+            state["done"] = True
+            splash.finish(status)
+
+    def build():
         from handkeys.window import MainWindow
+        from handkeys.vision import MODEL_PATH, list_cameras
         win = state["win"] = MainWindow(cfg)
-        splash.finish()
-        # appear right as the card bursts away
-        delay = max(0.0, (splash.exit_at - splash.now()) / splash.speed)
-        QTimer.singleShot(int(delay * 1000) + 60, win.show)
+        splash.exiting.connect(lambda: QTimer.singleShot(60, win.show))   # appear as the card bursts away
+        # start the camera + hand tracking now, so it's live the moment the window opens
+        splash.watch_modules = False
+        src = cfg["camera_index"]
+        if src == "url":
+            cam = str(cfg["camera_url"])
+        else:
+            cam = dict(list_cameras()).get(src, "Camera %d" % (int(src) + 1))
+        splash.set_progress("Opening camera", 0.66, cam)
+        win.start_vision()
+        v = win.vision
+        v.camera_info.connect(lambda w, h: splash.set_progress("Loading hand model", 0.80, MODEL_PATH))
+        v.status.connect(lambda text: text.startswith(("No camera", "Couldn't", "Type your")) and done(text))
+        v.frame_ready.connect(lambda *a: "done" not in state and (splash.set_progress("Ready", 1.0, "%s - tracking live" % cam), done()))
+        QTimer.singleShot(15000, done)   # never wait forever
+
+    def check():
+        if "building" in state or not loaded.is_set():
+            return
+        state["building"] = True
+        poll.stop()
+        splash.set_progress("Building window", 0.62)
+        QTimer.singleShot(40, build)   # let one frame show the text first
 
     poll = QTimer()
     poll.timeout.connect(check)

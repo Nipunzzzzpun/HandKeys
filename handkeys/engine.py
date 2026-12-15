@@ -30,7 +30,10 @@ class State:
         self.pointers = []     # (nx, ny, progress)
         self.events = []       # (element id, key index)
         self.focus = None      # (element id, key index)
+        self.keys = []         # every key in the current combo: [(element id, key index)]
+        self.pressed = False   # True = the label is a real press, False = just hovering over it
         self.contacts = []     # (nx, ny) fingertips touching the surface (better tracking)
+        self.meters = []       # (nx, ny, 0..1 how close to touching) for every fingertip (better tracking)
 
 
 def _short(key):
@@ -122,6 +125,31 @@ class KeyOutput:
             self.mouse.scroll(0, dy)
 
 
+class OneEuro:
+    """One Euro filter: smooths a lot when moving slowly (no jitter), little when moving fast (no lag)."""
+
+    def __init__(self, min_cutoff=1.0, beta=0.6, d_cutoff=1.0):
+        self.min_cutoff, self.beta, self.d_cutoff = min_cutoff, beta, d_cutoff
+        self.x = self.dx = self.t = None
+
+    @staticmethod
+    def _alpha(cutoff, dt):
+        tau = 1.0 / (2 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def __call__(self, x, t):
+        if self.x is None:
+            self.x, self.dx, self.t = x, 0.0, t
+            return x
+        dt = max(1e-3, t - self.t)
+        self.t = t
+        dx = (x - self.x) / dt
+        self.dx += self._alpha(self.d_cutoff, dt) * (dx - self.dx)
+        cutoff = self.min_cutoff + self.beta * abs(self.dx)
+        self.x += self._alpha(cutoff, dt) * (x - self.x)
+        return self.x
+
+
 class _Finger:
     __slots__ = ("hist", "state", "t", "pos", "peak")
 
@@ -163,9 +191,13 @@ class Engine:
         self.pad_prev = {}       # hand -> (eid, u, v, mode)
         self.pad_acc = [0.0, 0.0, 0.0]
         self.last_press = None   # (t, eid, key, conf, alts)
+        self.recent = deque(maxlen=12)   # (t, eid, key, conf) of recent presses, for combos
         self.contacts = {}       # (hand, finger) -> _Contact
         self.last_d = {}         # ("Right", "index") -> raw contact value (for calibration)
+        self.last_tip3d = {}     # ("Right", "index") -> fingertip in camera space (for calibration)
+        self.heights = {}        # (hand, finger) -> smoothed height above the desk
         self.held_mods = set()   # modifiers physically held in contact mode
+        self.pad_filters = {}    # hand -> (OneEuro u, OneEuro v) for trackpad smoothing
 
     # ------------------------------------------------------------ helpers
     def _hit(self, nx, ny):
@@ -202,6 +234,42 @@ class Engine:
     def contact_ready(self):
         return bool(self.cfg["better_tracking"]) and bool(self.cfg["touch_cal"])
 
+    def _tips_3d(self, hand):
+        """Fingertip positions in camera space (metres), from the 3D hand model + where it is in the
+        image (OpenCV solvePnP with a typical webcam lens). Used to know how high above the desk a
+        fingertip is."""
+        if not hand.world:
+            return None
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            return None
+        W = 1280.0
+        H = W / self.aspect
+        f = 0.9 * W
+        K = np.array([[f, 0, W / 2], [0, f, H / 2], [0, 0, 1]], dtype=np.float64)
+        obj = np.array(hand.world, dtype=np.float64)
+        img = np.array([(x * W, y * H) for x, y, _ in hand.pts], dtype=np.float64)
+        try:
+            ok, rvec, tvec = cv2.solvePnP(obj, img, K, None, flags=cv2.SOLVEPNP_SQPNP)
+        except cv2.error:
+            return None
+        if not ok:
+            return None
+        R, _ = cv2.Rodrigues(rvec)
+        cam = (R @ obj.T).T + tvec.reshape(1, 3)
+        return {name: tuple(float(v) for v in cam[TIPS[name]]) for name in TIPS}
+
+    def _height(self, p3):
+        """Height of a camera-space point above the calibrated desk plane, in units of the
+        calibrated hover height (0 = on the desk, 1 = where you hovered while calibrating)."""
+        plane = self.cfg["touch_plane"]
+        if not plane or p3 is None:
+            return None
+        c, n, h = plane["c"], plane["n"], max(plane["h"], 0.006)
+        return ((p3[0] - c[0]) * n[0] + (p3[1] - c[1]) * n[1] + (p3[2] - c[2]) * n[2]) / h
+
     def _palm_depth(self, hand):
         """How far each fingertip sits below the palm plane, in palm sizes (3D, view independent)."""
         W = hand.world or [(x * self.aspect, y, z * self.aspect) for x, y, z in hand.pts]
@@ -231,6 +299,7 @@ class Engine:
         elif send:
             token = self.out.down(spec, self.caps, self.held_mods)
         self.last_press = (now, el.id, k, self._conf(el, k, u, v, score), self._alts(el, k, u, v))
+        self.recent.append((now, el.id, k, self.last_press[3]))
         st.events.append((el.id, k))
         if self.on_press:
             self.on_press()
@@ -251,7 +320,7 @@ class Engine:
             cs.on, cs.key, cs.token, cs.pad = False, None, None, None
         self.held_mods.clear()
 
-    def _contact(self, hk, hand, pts, depth, now, st, typing):
+    def _contact(self, hk, hand, pts, depth, now, st, typing, tips3d=None):
         cal = self.cfg["touch_cal"]
         sens = self.cfg["touch_sens"]
         on_thr = 0.62 - 0.30 * (sens - 0.5)      # 0 = hovering, 1 = touching (from calibration)
@@ -268,16 +337,36 @@ class Engine:
             cs = self.contacts.setdefault((hk, name), _Contact())
             cs.ema = x if cs.ema is None else cs.ema * 0.45 + x * 0.55
             tip = pts[TIPS[name]]
-            if not cs.on and cs.ema > on_thr and typing:
+            # height gate: the fingertip must actually be down at the desk, not curled in the air
+            hgt = self._height(tips3d.get(name)) if tips3d else None
+            if hgt is not None:
+                prev = self.heights.get((hk, name))
+                hgt = hgt if prev is None else prev * 0.5 + hgt * 0.5
+                self.heights[(hk, name)] = hgt
+            if hgt is not None:
+                # desk height is the main signal (works for a straight pointing finger too);
+                # finger bend only helps right at the edge
+                on_h = 0.35 + 0.4 * (sens - 0.5)          # in hover heights: 0 = desk, 1 = hover
+                off_h = on_h + 0.3
+                start = hgt < on_h or (cs.ema > on_thr and hgt < on_h + 0.12)
+                stop = hgt > off_h or (hgt > on_h and cs.ema < off_thr)
+                close = max(0.0, min(1.0, 1.0 - (hgt - on_h) / (1.0 - on_h + 1e-6)))
+            else:                                         # no desk plane: finger bend only
+                start, stop = cs.ema > on_thr, cs.ema < off_thr
+                close = max(0.0, min(1.0, cs.ema / max(on_thr, 1e-6)))
+            if name != "thumb":
+                st.meters.append((tip[0], tip[1], 1.0 if cs.on else close))
+            if not cs.on and start and typing:
                 cs.on, cs.t, cs.moved = True, now, 0.0
                 el, k, u, v = self._hit(tip[0], tip[1])
                 if el is not None and el.kind == "trackpad" and name == "index":
+                    u, v = self._smooth_pad(hk, u, v, now, reset=True)
                     cs.pad = (el.id, u, v)
                 elif el is not None and k is not None:
                     if name != "thumb" or el.layout.keys[k].spec == "space":
                         cs.key = (el, k)
                         cs.token = self._key_down(el, k, u, v, now, st, hand.score)
-            elif cs.on and (cs.ema < off_thr or not typing):
+            elif cs.on and (stop or not typing):
                 if cs.key is not None:
                     self._key_up(cs.key[0], cs.key[1], cs.token)
                 if cs.pad is not None and now - cs.t < 0.25 and cs.moved < 0.35:
@@ -293,6 +382,7 @@ class Engine:
                 if cs.pad is not None:   # real trackpad: only moves while touching
                     el, _, u, v = self._hit(tip[0], tip[1])
                     if el is not None and el.id == cs.pad[0]:
+                        u, v = self._smooth_pad(hk, u, v, now)
                         du, dv = u - cs.pad[1], v - cs.pad[2]
                         cs.moved += math.hypot(du, dv)
                         cs.pad = (el.id, u, v)
@@ -319,6 +409,7 @@ class Engine:
             self.latched.clear()
         conf = self._conf(el, k, u, v, score)
         self.last_press = (now, el.id, k, conf, self._alts(el, k, u, v))
+        self.recent.append((now, el.id, k, conf))
         state.events.append((el.id, k))
         if self.on_press:
             self.on_press()
@@ -338,7 +429,14 @@ class Engine:
             depth = self._palm_depth(hand)
             for name, dval in depth.items():
                 self.last_d[(hand.label, name)] = dval
+            tips3d = self._tips_3d(hand) if self.cfg["better_tracking"] else None
+            if tips3d:
+                for name, p3 in tips3d.items():
+                    self.last_tip3d[(hand.label, name)] = p3
             contact = self.contact_ready()
+            # normal pressing (hover / tap / pinch over a key's area). With better tracking and
+            # "only press on touch", ONLY a real touch on the desk presses keys.
+            legacy = not (self.cfg["better_tracking"] and self.cfg["touch_only"]) and not contact
             ix, iy, _ = pts[8]
             ih = self.idx_hist.setdefault(hk, deque(maxlen=20))
             ih.append((now, ix, iy))
@@ -347,7 +445,7 @@ class Engine:
             el, k, u, v = self._hit(ix, iy)
             prog = 0.0
             if el is not None and k is not None:
-                if mode == "hover" and typing_enabled and not contact:
+                if mode == "hover" and typing_enabled and legacy:
                     d = self.dwell.get(hk)
                     if d is None or d[0] != el.id or d[1] != k:
                         d = [el.id, k, now]
@@ -373,7 +471,7 @@ class Engine:
             pinched = d_pinch < (0.42 if was else 0.28)
             self.pinch[hk] = pinched
             onset = pinched and not was
-            if onset and typing_enabled and not contact:
+            if onset and typing_enabled and legacy:
                 # use where the index finger was just before the pinch started
                 past = [h for h in ih if now - h[0] >= 0.12]
                 px, py = (past[-1][1], past[-1][2]) if past else (ix, iy)
@@ -389,8 +487,8 @@ class Engine:
 
             if contact:
                 # ---- better tracking: real touches
-                self._contact(hk, hand, pts, depth, now, st, typing_enabled)
-            else:
+                self._contact(hk, hand, pts, depth, now, st, typing_enabled, tips3d)
+            if legacy:
                 # ---- taps
                 if mode == "tap" and typing_enabled:
                     self._taps(hk, hand, pts, scale, now, st)
@@ -399,7 +497,7 @@ class Engine:
                     self._trackpad(hk, pts, now)
 
         # forget hands that vanished
-        for store in (self.dwell, self.pinch, self.idx_hist, self.pad_prev):
+        for store in (self.dwell, self.pinch, self.idx_hist, self.pad_prev, self.pad_filters):
             for hk in list(store):
                 if hk not in live_hands:
                     store.pop(hk, None)
@@ -413,15 +511,17 @@ class Engine:
                     self._key_up(cs.key[0], cs.key[1], cs.token)
 
         # ---- what the right panel shows
-        if self.last_press and now - self.last_press[0] < 1.2:
-            t, eid, k, conf, alts = self.last_press
-            el = next((e for e in self.elements if e.id == eid), None)
-            if el is not None:
-                st.label = _big_label(el.layout.keys[k])
-                st.confidence = conf
-                st.alternatives = alts
-                st.progress = max(0.0, 1.0 - (now - t) / 0.6)
-                st.focus = (eid, k)
+        combo = self._combo(now)
+        if combo:
+            keys, conf = combo
+            t, eid, k, _, alts = self.last_press
+            st.label = " + ".join(_big_label(key) for _, _, key in keys)
+            st.keys = [(eid2, k2) for eid2, k2, _ in keys]
+            st.confidence = conf
+            st.alternatives = alts if len(keys) == 1 else []
+            st.progress = 1.0 if self._held_keys() else max(0.0, 1.0 - (now - t) / 0.6)
+            st.focus = st.keys[-1]
+            st.pressed = True
         elif best_hover is not None:
             _, el, k, u, v, prog, c = best_hover
             st.label = _big_label(el.layout.keys[k])
@@ -430,6 +530,45 @@ class Engine:
             st.progress = prog
             st.focus = (el.id, k)
         return st
+
+    def _smooth_pad(self, hk, u, v, now, reset=False):
+        """Trackpad position after smoothing (setting 0 = raw, 1 = very smooth)."""
+        sm = self.cfg["trackpad_smoothing"]
+        if sm <= 0.01:
+            return u, v
+        f = self.pad_filters.get(hk)
+        if f is None or reset:
+            min_cut = 4.0 * (1.0 - sm) ** 2 + 0.25      # Hz: lower = smoother when moving slowly
+            f = self.pad_filters[hk] = (OneEuro(min_cut, 0.5), OneEuro(min_cut, 0.5))
+        return f[0](u, now), f[1](v, now)
+
+    def _held_keys(self):
+        return [cs.key for cs in self.contacts.values() if cs.on and cs.key is not None]
+
+    def _combo(self, now):
+        """Keys to show together: everything held down (better tracking) plus keys pressed
+        within a quarter second of the latest press. Modifiers first, like 'Shift + A'."""
+        by_id = {e.id: e for e in self.elements}
+        out, seen, confs = [], set(), []
+        for el, k in self._held_keys():
+            if (el.id, k) not in seen:
+                seen.add((el.id, k))
+                out.append((el.id, k, el.layout.keys[k]))
+        if self.last_press and now - self.last_press[0] < 1.2:
+            latest = self.last_press[0]
+            for t, eid, k, conf in self.recent:
+                el = by_id.get(eid)
+                if el is None or latest - t > 0.25 or (eid, k) in seen:
+                    continue
+                seen.add((eid, k))
+                out.append((eid, k, el.layout.keys[k]))
+                confs.append(conf)
+        if not out:
+            return None
+        order = {"ctrl": 0, "shift": 1, "alt": 2, "win": 3}
+        out.sort(key=lambda item: order.get(item[2].spec, 9))
+        conf = min(confs) if confs else (self.last_press[3] if self.last_press else 1.0)
+        return out, conf
 
     def _taps(self, hk, hand, pts, scale, now, st):
         sens = self.cfg["tap_sens"]
@@ -488,8 +627,10 @@ class Engine:
         two = el2 is el and math.hypot(u2 - u, v2 - v) < 1.2
         mode = "scroll" if two else "move"
         prev = self.pad_prev.get(hk)
+        fresh = prev is None or prev[0] != el.id or prev[3] != mode
+        u, v = self._smooth_pad(hk, u, v, now, reset=fresh)
         self.pad_prev[hk] = (el.id, u, v, mode)
-        if prev is None or prev[0] != el.id or prev[3] != mode:
+        if fresh:
             return
         du, dv = u - prev[1], v - prev[2]
         if self.out is None or not self.cfg["send_keys"]:
@@ -513,4 +654,6 @@ class Engine:
 def _big_label(key):
     if len(key.spec) == 1:
         return key.spec.upper()
-    return {"space": "space", "backspace": "⌫", "enter": "⏎", "caps": "caps"}.get(key.spec, key.label)
+    return {"space": "Space", "backspace": "⌫", "enter": "⏎", "caps": "Caps", "shift": "Shift", "ctrl": "Ctrl",
+            "alt": "Alt", "win": "Win", "esc": "Esc", "menu": "☰", "left": "←", "right": "→", "up": "↑",
+            "down": "↓", "numlock": "Num"}.get(key.spec, key.label)

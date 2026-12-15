@@ -1,5 +1,6 @@
 """Dramatic startup animation. Everything is drawn from the time since it started."""
 import math
+import sys
 import time
 
 from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QTimer, Signal
@@ -36,7 +37,9 @@ def seg(t, start, length):
 
 class Splash(QWidget):
     intro_done = Signal()
+    exiting = Signal()     # the card starts bursting away: show the main window now
     finished = Signal()
+    cancelled = Signal()   # the X was clicked
 
     def __init__(self, speed=1.0):
         super().__init__()
@@ -55,6 +58,13 @@ class Splash(QWidget):
         self.exit_at = None
         self.loading = True
         self._intro_sent = False
+        self.status = "Starting"        # what is loading right now (shown bottom-right)
+        self.path = ""                  # full path of the file being loaded (shown under the bar)
+        self.watch_modules = True       # show Python files as they get imported
+        self.target = 0.0               # real loading progress 0..1
+        self.prog = 0.0                 # what the bar shows (eases toward target)
+        self._want_exit = False
+        self.hover_x = 0.0
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.setInterval(7)
@@ -62,31 +72,72 @@ class Splash(QWidget):
         self.timer.start()
 
         self.title_font = theme.font(96 * self.k)
-        self.sub_font = theme.font(19 * self.k)
+        self.sub_font = theme.font(18 * self.k)
+        self.path_font = theme.font(11.5 * self.k)
+        self.setMouseTracking(True)
         fm = QFontMetricsF(self.title_font)
         self.title = "HandKeys"
         self.letter_x = [fm.horizontalAdvance(self.title[:i]) for i in range(len(self.title))]
-        self.lines = ["Made possible using Python, this is the build", "version %s" % __version__]
+        self.lines = ["App for AR keyboard, and advanced mouse tracking,", "made by Nipun."]
+        self.version = "Version %s" % __version__
 
     # ------------------------------------------------------------ timeline control
     def now(self):
         return (time.perf_counter() - self.t0) * self.speed + self.skip
 
+    def set_progress(self, text, frac, path=None):
+        """Thread-safe enough: plain attribute writes, read when painting."""
+        self.status = text
+        self.target = max(self.target, min(1.0, frac))
+        if path is not None:
+            self.path = path
+
+    def _close_rect(self):
+        k = self.k
+        cx, cy = (MARGIN + 845) * k, (MARGIN + 55) * k
+        return QRectF(cx - 24 * k, cy - 24 * k, 48 * k, 48 * k)
+
+    def mouseMoveEvent(self, e):
+        over = self._close_rect().contains(e.position())
+        self.hover_x = 1.0 if over else 0.0
+        self.setCursor(Qt.PointingHandCursor if over else Qt.ArrowCursor)
+
     def mouseReleaseEvent(self, e):
+        if self._close_rect().contains(e.position()) and self.now() > 1.0:
+            self.cancelled.emit()        # X: don't start HandKeys at all
+            return
         t = self.now()
         if t < INTRO_END:
-            self.skip += INTRO_END - t   # jump to the end of the intro
+            self.skip += INTRO_END - t   # click anywhere else: jump to the end of the intro
 
-    def finish(self):
-        """Start the exit as soon as the intro has finished playing."""
+    def finish(self, status="Ready"):
+        """Everything is loaded: leave once the intro has played and the bar is full."""
         self.loading = False
-        self.exit_at = max(self.now(), INTRO_END + 0.25)
+        self.set_progress(status, 1.0)
+        self._want_exit = True
 
     def _tick(self):
         t = self.now()
+        # newest imported module -> its file path (dicts keep insertion order)
+        if self.watch_modules:
+            try:
+                name = next(reversed(sys.modules))
+                f = getattr(sys.modules.get(name), "__file__", None)
+                if f:
+                    self.path = f
+            except (RuntimeError, StopIteration):
+                pass
+        # the bar glides toward the real progress, but never faster than a minimum pace
+        cap = max(0.0, (t - 2.0) / 2.3)
+        self.prog += (min(self.target, cap) - self.prog) * 0.08
+        if self.target >= 1.0 and self.prog > 0.995:
+            self.prog = 1.0
         if not self._intro_sent and t >= INTRO_END:
             self._intro_sent = True
             self.intro_done.emit()
+        if self._want_exit and self.exit_at is None and self.prog >= 1.0 and t >= INTRO_END + 0.25:
+            self.exit_at = t
+            self.exiting.emit()
         if self.exit_at is not None and t >= self.exit_at + EXIT_LEN:
             self.timer.stop()
             self.finished.emit()
@@ -112,7 +163,7 @@ class Splash(QWidget):
         dot = 70 * k * pop
         w = theme.lerp(dot, card.width(), grow)
         h = theme.lerp(dot, card.height(), grow)
-        rad = theme.lerp(dot / 2, 48 * k, grow)
+        rad = theme.lerp(dot / 2, 42 * k, grow)
         # exit: the whole card (text included) bursts outward while fading
         sc = 1.0 + 0.10 * ease(QEasingCurve.InCubic, out)
         op = 1.0 - ease(QEasingCurve.InQuad, out)
@@ -173,11 +224,25 @@ class Splash(QWidget):
             p.fillRect(card, grad)
         p.restore()
 
-        # 3) title letters drop in one by one
+        # close button (top-right)
+        xo = seg(t, 1.15, 0.35) * op
+        if xo > 0:
+            p.save()
+            p.setOpacity(xo)
+            cr = self._close_rect()
+            if self.hover_x:
+                p.setPen(Qt.NoPen)
+                p.setBrush(theme.white(0.18))
+                p.drawEllipse(cr.center(), 22 * k, 22 * k)
+            theme.draw_icon(p, "close", cr.center().x(), cr.center().y(), 40 * k, theme.WHITE)
+            p.restore()
+
+        # 3) title letters drop in one by one (centred), then the title slides up for the details
         p.setFont(self.title_font)
         fm = QFontMetricsF(self.title_font)
-        base_x = card.x() + 82 * k
-        base_y = card.y() + 265 * k
+        base_x = card.x() + 64 * k
+        lift = ease(QEasingCurve.InOutCubic, seg(t, 1.7, 0.55))
+        base_y = card.y() + (258 - 52 * lift) * k
         for i, ch in enumerate(self.title):
             lt = ease(QEasingCurve.OutBack, seg(t, 0.92 + i * 0.06, 0.55))
             lo = seg(t, 0.92 + i * 0.06, 0.25)
@@ -197,32 +262,52 @@ class Splash(QWidget):
             p.drawText(QPointF(-cw / 2, 0), ch)
             p.restore()
 
-        # 5) subtitle types itself out
+        # 5) details slide in under the title: subtitle (typed), loading status, progress bar
+        det = ease(QEasingCurve.OutCubic, seg(t, 1.95, 0.5))
+        slide = (1 - det) * 18 * k
         p.setFont(self.sub_font)
         total = sum(len(s) for s in self.lines)
-        typed = int(total * seg(t, 1.55, 0.75))
-        sub_op = seg(t, 1.5, 0.2) * (1 - ease(QEasingCurve.InQuad, out * 1.4))
+        typed = int(total * seg(t, 2.0, 0.75))
+        sub_op = det
         p.setOpacity(op * sub_op)
         p.setPen(theme.WHITE)
-        y = card.y() + 383 * k
+        y = card.y() + 258 * k + slide
         shown = typed
         caret_line = None
         for li, line in enumerate(self.lines):
             part = line[:max(0, shown)]
-            p.drawText(QPointF(base_x, y + li * 27 * k), part)
+            p.drawText(QPointF(base_x, y + li * 23 * k), part)
             if 0 < shown <= len(line) or (shown > len(line) and li == len(self.lines) - 1):
                 caret_line = (li, QFontMetricsF(self.sub_font).horizontalAdvance(part))
             shown -= len(line)
-        if caret_line and (typed < total or int(t * 2.5) % 2 == 0) and t < INTRO_END + 0.8:
+        if caret_line and typed < total:
             li, cx = caret_line
-            p.fillRect(QRectF(base_x + cx + 3 * k, y + li * 27 * k - 17 * k, 2 * k, 21 * k), theme.WHITE)
+            p.fillRect(QRectF(base_x + cx + 3 * k, y + li * 23 * k - 16 * k, 2 * k, 20 * k), theme.WHITE)
 
-        # still loading after the intro? three soft dots bottom-right
-        if self.loading and t > INTRO_END:
-            p.setOpacity(op * min(1.0, (t - INTRO_END) * 3))
-            for i in range(3):
-                ph = (math.sin((t * 5) - i * 0.9) + 1) / 2
-                p.setBrush(theme.white(0.35 + 0.65 * ph))
-                p.setPen(Qt.NoPen)
-                p.drawEllipse(QPointF(card.right() - (70 - i * 18) * k, card.bottom() - 46 * k), 4.5 * k, 4.5 * k)
+        # what is loading right now, right-aligned
+        if det > 0:
+            p.setOpacity(op * det)
+            status = self.status + ("" if not self.loading else "." * (1 + int(t * 3) % 3))
+            p.drawText(QRectF(card.x(), y - 20 * k, card.x() + 845 * k - card.x(), 26 * k),
+                       Qt.AlignRight | Qt.AlignVCenter, status)
+            # progress bar
+            bx0, bx1 = card.x() + 78 * k, card.x() + 823 * k
+            by = card.y() + 318 * k + slide
+            p.setPen(QPen(theme.white(0.3), 7 * k, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(bx0, by), QPointF(bx1, by))
+            if self.prog > 0.002:
+                p.setPen(QPen(theme.WHITE, 7 * k, Qt.SolidLine, Qt.RoundCap))
+                p.drawLine(QPointF(bx0, by), QPointF(bx0 + (bx1 - bx0) * self.prog, by))
+            # full path of whatever is loading, under the bar
+            if self.path:
+                p.setFont(self.path_font)
+                p.setPen(theme.white(0.75))
+                fmp = QFontMetricsF(self.path_font)
+                txt = fmp.elidedText(self.path, Qt.ElideMiddle, bx1 - bx0)
+                p.drawText(QRectF(base_x, by + 12 * k, bx1 - base_x, 20 * k), Qt.AlignLeft | Qt.AlignVCenter, txt)
+            # version, small, under the path
+            p.setFont(self.path_font)
+            p.setPen(theme.white(0.75))
+            p.drawText(QRectF(base_x, by + 31 * k, bx1 - base_x, 20 * k), Qt.AlignLeft | Qt.AlignVCenter,
+                       self.version)
         p.end()
