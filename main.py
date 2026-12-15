@@ -1,7 +1,24 @@
 """HandKeys - type and move the mouse with your hands, no keyboard needed."""
+import faulthandler
 import os
 import sys
 import threading
+import traceback
+
+# ---- crash log: errors (and hard crashes) go to logs/crash.log, since run.bat has no console
+_LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+os.makedirs(_LOG_DIR, exist_ok=True)
+_log = open(os.path.join(_LOG_DIR, "crash.log"), "w", encoding="utf-8", buffering=1)
+faulthandler.enable(_log)
+
+
+def _excepthook(kind, value, tb):
+    _log.write("".join(traceback.format_exception(kind, value, tb)) + "\n")
+    sys.__excepthook__(kind, value, tb)
+
+
+sys.excepthook = _excepthook
+threading.excepthook = lambda a: _excepthook(a.exc_type, a.exc_value, a.exc_traceback)
 
 os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
 

@@ -204,7 +204,8 @@ class MainWindow(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
-        if self.vision is None:
+        if not getattr(self, "_shown_once", False):
+            self._shown_once = True          # only once (pinning re-shows the window)
             QTimer.singleShot(0, self._first_show)
 
     def _first_show(self):

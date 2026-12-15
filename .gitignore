@@ -21,3 +21,6 @@ Thumbs.db
 
 # made by set_folder_icon.bat
 desktop.ini
+
+# crash logs
+logs/
