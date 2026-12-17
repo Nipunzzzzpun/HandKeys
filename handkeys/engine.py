@@ -5,7 +5,7 @@ Press modes
   tap   : tap a finger down (fast dip of the fingertip relative to its knuckle)
   pinch : point with the index finger, pinch thumb + index to press
 The trackpad element moves the mouse with the index finger, pinch (or tap) clicks,
-index + middle finger together scrolls.
+index + middle finger together scrolls. Its Left / Right buttons click like a laptop's.
 
 Better tracking (contact mode)
   Uses MediaPipe's 3D hand model: how far each fingertip is bent below the palm.
@@ -106,19 +106,31 @@ class KeyOutput:
         return None
 
     def up(self, token):
-        if self.kb is not None and token is not None:
-            try:
+        if token is None:
+            return
+        try:
+            if isinstance(token, tuple) and token[0] == "mouse":
+                if self.mouse is not None:
+                    self.mouse.release(token[1])
+            elif self.kb is not None:
                 self.kb.release(token)
-            except Exception:
-                pass
+        except Exception:
+            pass
+
+    def mouse_down(self, button="left"):
+        if self.mouse is None:
+            return None
+        b = self._B.right if button == "right" else self._B.left
+        self.mouse.press(b)
+        return ("mouse", b)
 
     def move(self, dx, dy):
         if self.mouse is not None and (dx or dy):
             self.mouse.move(int(round(dx)), int(round(dy)))
 
-    def click(self):
+    def click(self, button="left"):
         if self.mouse is not None:
-            self.mouse.click(self._B.left)
+            self.mouse.click(self._B.right if button == "right" else self._B.left)
 
     def scroll(self, dy):
         if self.mouse is not None and dy:
@@ -208,7 +220,7 @@ class Engine:
                 continue
             u, v = uv
             if el.kind == "trackpad":
-                return el, None, u, v
+                return el, el.layout.key_at(u, v), u, v   # a Left/Right button, or None on the surface
             k = el.layout.key_at(u, v)
             if k is None:
                 k = el.layout.nearest(u, v, 1)[0]
@@ -290,7 +302,10 @@ class Engine:
         spec = el.layout.keys[k].spec
         token = None
         send = self.out is not None and self.cfg["send_keys"]
-        if spec == "caps":
+        if spec.startswith("mouse_"):
+            if send:     # held while touching, so you can drag things
+                token = self.out.mouse_down("right" if spec == "mouse_right" else "left")
+        elif spec == "caps":
             self.caps = not self.caps
         elif spec in MODIFIERS:
             self.held_mods.add(spec)
@@ -359,11 +374,12 @@ class Engine:
             if not cs.on and start and typing:
                 cs.on, cs.t, cs.moved = True, now, 0.0
                 el, k, u, v = self._hit(tip[0], tip[1])
-                if el is not None and el.kind == "trackpad" and name == "index":
+                if el is not None and el.kind == "trackpad" and k is None and name == "index":
                     u, v = self._smooth_pad(hk, u, v, now, reset=True)
                     cs.pad = (el.id, u, v)
                 elif el is not None and k is not None:
-                    if name != "thumb" or el.layout.keys[k].spec == "space":
+                    spec = el.layout.keys[k].spec
+                    if name != "thumb" or spec == "space":
                         cs.key = (el, k)
                         cs.token = self._key_down(el, k, u, v, now, st, hand.score)
             elif cs.on and (stop or not typing):
@@ -386,6 +402,7 @@ class Engine:
                         du, dv = u - cs.pad[1], v - cs.pad[2]
                         cs.moved += math.hypot(du, dv)
                         cs.pad = (el.id, u, v)
+                        du, dv = (-du if el.invert_x else du), (-dv if el.invert_y else dv)
                         if self.out is not None and self.cfg["send_keys"]:
                             lay = el.layout
                             speed = self.cfg["trackpad_speed"] * 1.3
@@ -399,7 +416,10 @@ class Engine:
     def _press(self, el, k, u, v, now, state, score=1.0):
         key = el.layout.keys[k]
         spec = key.spec
-        if spec in MODIFIERS:
+        if spec.startswith("mouse_"):
+            if self.out is not None and self.cfg["send_keys"]:
+                self.out.click("right" if spec == "mouse_right" else "left")
+        elif spec in MODIFIERS:
             self.latched ^= {spec}
         elif spec == "caps":
             self.caps = not self.caps
@@ -477,12 +497,12 @@ class Engine:
                 px, py = (past[-1][1], past[-1][2]) if past else (ix, iy)
                 pel, pk, pu, pv = self._hit(px, py)
                 if pel is not None:
-                    if pel.kind == "trackpad":
+                    if pel.kind == "trackpad" and pk is None:
                         if self.out is not None and self.cfg["send_keys"]:
                             self.out.click()
                         if self.on_press:
                             self.on_press()
-                    elif mode == "pinch" and pk is not None:
+                    elif pk is not None and (mode == "pinch" or pel.kind == "trackpad"):
                         self._press(pel, pk, pu, pv, now, st, hand.score)
 
             if contact:
@@ -605,9 +625,9 @@ class Engine:
                                     default=f.peak)
                     if f.peak >= strongest * 0.55:
                         el, k, u, v = self._hit(tip[0], tip[1])
-                        if el is not None and k is not None and el.kind != "trackpad":
+                        if el is not None and k is not None:
                             spec = el.layout.keys[k].spec
-                            if name != "thumb" or spec == "space":
+                            if name != "thumb" or spec == "space":   # thumbs only press space (pinching moves the thumb)
                                 self._press(el, k, u, v, now, st, hand.score)
                         elif el is not None and el.kind == "trackpad" and name == "index":
                             if self.out is not None and self.cfg["send_keys"]:
@@ -618,8 +638,8 @@ class Engine:
 
     def _trackpad(self, hk, pts, now):
         ix, iy, _ = pts[8]
-        el, _, u, v = self._hit(ix, iy)
-        if el is None or el.kind != "trackpad":
+        el, k, u, v = self._hit(ix, iy)
+        if el is None or el.kind != "trackpad" or k is not None:   # off the pad, or on a button
             self.pad_prev.pop(hk, None)
             return
         mx, my, _ = pts[12]
@@ -633,6 +653,7 @@ class Engine:
         if fresh:
             return
         du, dv = u - prev[1], v - prev[2]
+        du, dv = (-du if el.invert_x else du), (-dv if el.invert_y else dv)
         if self.out is None or not self.cfg["send_keys"]:
             return
         lay = el.layout
@@ -656,4 +677,5 @@ def _big_label(key):
         return key.spec.upper()
     return {"space": "Space", "backspace": "⌫", "enter": "⏎", "caps": "Caps", "shift": "Shift", "ctrl": "Ctrl",
             "alt": "Alt", "win": "Win", "esc": "Esc", "menu": "☰", "left": "←", "right": "→", "up": "↑",
-            "down": "↓", "numlock": "Num"}.get(key.spec, key.label)
+            "down": "↓", "numlock": "Num", "mouse_left": "Left click",
+            "mouse_right": "Right click"}.get(key.spec, key.label)

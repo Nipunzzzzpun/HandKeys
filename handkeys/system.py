@@ -59,51 +59,84 @@ def reassert_topmost(widget, on=True):
     _user32.SetWindowPos(hwnd, HWND_TOPMOST if on else HWND_NOTOPMOST, 0, 0, 0, 0, flags)
 
 
-class Sound:
-    """Key click using Windows' built-in player (no extra libraries).
+AUDIO_EXTS = (".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".wma")
 
-    .wav only. Volume is applied by writing a quieter copy of the file to the temp folder.
-    """
+
+def user_sounds_dir():
+    """Sounds you add yourself live here (outside the project, so they don't go to GitHub)."""
+    base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
+    d = os.path.join(base, "HandKeys", "sounds")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def find_sound(filename):
+    for folder in (user_sounds_dir(), SOUNDS_DIR):
+        path = os.path.join(folder, filename)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def list_sounds():
+    names = []
+    for folder in (SOUNDS_DIR, user_sounds_dir()):
+        try:
+            for f in sorted(os.listdir(folder)):
+                if f.lower().endswith(AUDIO_EXTS) and f not in names:
+                    names.append(f)
+        except OSError:
+            pass
+    return names
+
+
+class Sound:
+    """Key click through Windows' built-in media player (MCI): plays .wav, .mp3, .wma and anything
+    else Windows can decode, with volume control and no extra libraries. A few 'voices' so fast
+    typing can overlap."""
+
+    VOICES = 4
 
     def __init__(self, parent=None):
-        self.file = None
-        self.volume = None
         self.path = None
+        self.volume = 1.0
+        self.aliases = []
+        self._i = 0
+
+    @staticmethod
+    def _mci(cmd):
+        if not IS_WIN:
+            return 1
+        buf = ctypes.create_unicode_buffer(256)
+        return ctypes.windll.winmm.mciSendStringW(cmd, buf, 255, None)
+
+    def _close(self):
+        for a in self.aliases:
+            self._mci("close %s" % a)
+        self.aliases = []
 
     def load(self, filename, volume):
-        if filename == self.file and volume == self.volume:
-            return
-        self.file, self.volume = filename, volume
-        self.path = None
-        src = os.path.join(SOUNDS_DIR, filename)
-        if not os.path.exists(src):
-            return
-        if volume >= 0.999:
-            self.path = src
-            return
-        try:
-            import tempfile
-            import wave
-
-            import numpy as np
-            with wave.open(src, "rb") as w:
-                params = w.getparams()
-                data = w.readframes(params.nframes)
-            if params.sampwidth != 2:          # only 16-bit can be scaled; play others as-is
-                self.path = src
-                return
-            samples = (np.frombuffer(data, np.int16) * max(0.0, volume)).astype(np.int16)
-            out = os.path.join(tempfile.gettempdir(), "handkeys_click.wav")
-            with wave.open(out, "wb") as w:
-                w.setparams(params)
-                w.writeframes(samples.tobytes())
-            self.path = out
-        except Exception:
-            self.path = src
+        path = find_sound(filename)
+        if path != self.path:
+            self._close()
+            self.path = path
+            if path and IS_WIN:
+                for i in range(self.VOICES):
+                    alias = "handkeys_snd%d" % i
+                    self._mci("close %s" % alias)
+                    if self._mci('open "%s" type mpegvideo alias %s' % (path, alias)) == 0:
+                        self.aliases.append(alias)
+        self.volume = max(0.0, min(1.0, volume))
+        for a in self.aliases:
+            self._mci("setaudio %s volume to %d" % (a, int(self.volume * 1000)))
 
     def play(self):
-        if not self.path or self.volume is not None and self.volume <= 0.001:
+        if self.volume <= 0.001 or not self.path:
             return
-        if IS_WIN:
+        if self.aliases:
+            a = self.aliases[self._i % len(self.aliases)]
+            self._i += 1
+            self._mci("play %s from 0" % a)
+        elif IS_WIN and self.path.lower().endswith(".wav"):   # fallback: plain .wav player
             import winsound
             winsound.PlaySound(self.path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)

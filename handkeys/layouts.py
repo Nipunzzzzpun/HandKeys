@@ -89,8 +89,13 @@ def build_numpad():
     return Layout("numpad", "Numpad", 4, 5, keys)
 
 
+PAD_H = 3.5   # trackpad: the surface is above this line, the Left / Right buttons below it
+
+
 def build_trackpad():
-    return Layout("trackpad", "Trackpad", 7, 4.6, [], pad=0.0)
+    keys = [Key("Left", "mouse_left", 0, PAD_H, 3.5, 4.6 - PAD_H),
+            Key("Right", "mouse_right", 3.5, PAD_H, 3.5, 4.6 - PAD_H)]
+    return Layout("trackpad", "Trackpad", 7, 4.6, keys, pad=0.0)
 
 
 LAYOUTS = {"keyboard": build_keyboard(), "numpad": build_numpad(), "trackpad": build_trackpad()}
@@ -108,6 +113,8 @@ class Element:
         self.kind = kind
         self.quad = [tuple(p) for p in quad]   # position when the surface anchor was set
         self.id = eid or uuid.uuid4().hex[:8]
+        self.invert_x = False                   # trackpad: swap left / right movement
+        self.invert_y = False                   # trackpad: swap up / down movement
         self.warp = None                        # QTransform: anchor frame -> current frame (surface tracking)
 
     def view_quad(self):
@@ -168,11 +175,19 @@ class Element:
         self.quad = self.quad[-steps:] + self.quad[:-steps] if steps else self.quad
 
     def to_dict(self):
-        return {"kind": self.kind, "quad": self.view_quad(), "id": self.id}
+        d = {"kind": self.kind, "quad": self.view_quad(), "id": self.id}
+        if self.invert_x:
+            d["invert_x"] = True
+        if self.invert_y:
+            d["invert_y"] = True
+        return d
 
     @staticmethod
     def from_dict(d):
-        return Element(d["kind"], d["quad"], d.get("id"))
+        el = Element(d["kind"], d["quad"], d.get("id"))
+        el.invert_x = bool(d.get("invert_x", False))
+        el.invert_y = bool(d.get("invert_y", False))
+        return el
 
     @staticmethod
     def from_rect(kind, x, y, w, h, flipped):
@@ -207,27 +222,43 @@ def paint_layout(p: QPainter, lay: Layout, opacity=1.0, px_per_unit=100.0, highl
     u = 1.0 / max(px_per_unit, 1e-3)  # one screen pixel in layout units
     frame = QRectF(0, 0, lay.w, lay.h)
 
-    if lay.kind == "trackpad" and only is None:
-        p.setPen(QPen(outline, 3 * u))
-        p.setBrush(theme.white(0.35))
-        p.drawRoundedRect(frame.adjusted(1.5 * u, 1.5 * u, -1.5 * u, -1.5 * u), 0.45, 0.45)
-        p.setPen(Qt.NoPen)
-        p.setBrush(theme.with_alpha(outline, 0.25))
-        p.drawRoundedRect(QRectF(lay.w / 2 - 0.9, lay.h - 0.45, 1.8, 0.12), 0.06, 0.06)
-        if not mini:
+    if lay.kind == "trackpad":
+        if only is None:
+            p.setPen(QPen(outline, 3 * u))
+            p.setBrush(theme.white(0.35))
+            p.drawRoundedRect(frame.adjusted(1.5 * u, 1.5 * u, -1.5 * u, -1.5 * u), 0.45, 0.45)
+            # line between the surface and the buttons, and between the two buttons
+            p.setPen(QPen(theme.with_alpha(outline, 0.6), 1.6 * u))
+            p.drawLine(QPointF(0.25, PAD_H), QPointF(lay.w - 0.25, PAD_H))
+            p.drawLine(QPointF(lay.w / 2, PAD_H + 0.18), QPointF(lay.w / 2, lay.h - 0.18))
+            if not mini:
+                p.save()
+                p.translate(lay.w / 2, PAD_H / 2)
+                p.scale(u, u)
+                p.setPen(theme.with_alpha(outline, 0.55))
+                p.setFont(theme.font(max(10, 0.42 * px_per_unit)))
+                p.drawText(QRectF(-500, -100, 1000, 200), Qt.AlignCenter, "Trackpad")
+                p.restore()
+        for i, k in enumerate(lay.keys):            # Left / Right click buttons
+            if only is not None and i not in only:
+                continue
+            amt = max(flash.get(i, 0.0), highlight.get(i, 0.0) * 0.28)
+            r = QRectF(k.x + 0.14, k.y + 0.12, k.w - 0.28, k.h - 0.24)
+            if amt > 0.01:
+                p.setPen(Qt.NoPen)
+                p.setBrush(theme.with_alpha(accent, amt))
+                p.drawRoundedRect(r, 0.22, 0.22)
             p.save()
-            p.translate(lay.w / 2, lay.h / 2)
+            p.translate(r.center())
             p.scale(u, u)
-            p.setPen(theme.with_alpha(outline, 0.55))
-            p.setFont(theme.font(max(10, 0.42 * px_per_unit)))
-            p.drawText(QRectF(-500, -100, 1000, 200), Qt.AlignCenter, "Trackpad")
+            p.setPen(theme.lerp_color(theme.with_alpha(outline, 0.75), theme.WHITE, min(1.0, amt * 1.2)))
+            p.setFont(theme.font(max(8, 0.30 * px_per_unit)))
+            rw, rh = r.width() * px_per_unit, r.height() * px_per_unit
+            p.drawText(QRectF(-rw / 2, -rh / 2, rw, rh), Qt.AlignCenter, k.label)
             p.restore()
         p.restore()
         return
 
-    if lay.kind == "trackpad":
-        p.restore()
-        return
     # outer frame
     if only is None:
         p.setPen(QPen(outline, (3 if not mini else 1.2) * u))

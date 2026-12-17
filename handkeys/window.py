@@ -872,8 +872,17 @@ class MainWindow(QWidget):
         m = styled_menu(self, self.g.s)
         acts = {m.addAction("Rotate 90°"): "rot90", m.addAction("Rotate 180°"): "rot180",
                 m.addAction("Straighten shape"): "reset", m.addAction("Bring to front"): "front"}
+        if el.kind == "trackpad":
+            m.addSeparator()
+            for label, attr in (("Invert left / right", "invert_x"), ("Invert up / down", "invert_y")):
+                act = m.addAction(label)
+                act.setCheckable(True)
+                act.setChecked(getattr(el, attr))
+                acts[act] = attr
         a = m.exec(gpos)
         what = acts.get(a)
+        if what in ("invert_x", "invert_y"):
+            setattr(el, what, not getattr(el, what))
         if what == "rot90":
             el.rotate(1)
         elif what == "rot180":

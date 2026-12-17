@@ -466,12 +466,9 @@ def _ms(v):
 
 
 def _sound_files():
-    from .theme import SOUNDS_DIR
-    try:
-        files = sorted(f for f in os.listdir(SOUNDS_DIR) if f.lower().endswith(".wav"))
-    except OSError:
-        files = []
-    return [(f, f) for f in files] or [("PlaceholderClick.wav", "PlaceholderClick.wav")]
+    from .system import list_sounds
+    files = [(f, f) for f in list_sounds()] or [("PlaceholderClick.wav", "PlaceholderClick.wav")]
+    return files + [("__add__", "+  Add sound file…")]
 
 
 def _camera_options():
@@ -698,6 +695,26 @@ class SettingsPanel(QWidget):
                 b.clicked.connect(lambda a=row[1]: self.action.emit(a))
                 y += 46 * s + gap + 4 * s
 
+    def _add_sound(self):
+        """Pick any audio file (mp3, wav, ...) and copy it into your HandKeys sounds folder."""
+        import shutil
+        from PySide6.QtWidgets import QFileDialog
+        from .system import AUDIO_EXTS, user_sounds_dir
+        pattern = " ".join("*" + e for e in AUDIO_EXTS)
+        path, _ = QFileDialog.getOpenFileName(self.window(), "Choose a key press sound",
+                                              os.path.expanduser("~"), "Audio files (%s)" % pattern)
+        if path:
+            name = os.path.basename(path)
+            try:
+                shutil.copy2(path, os.path.join(user_sounds_dir(), name))
+            except OSError:
+                name = None
+            if name:
+                self.cfg.set("sound_file", name)
+                if not self.cfg["sound"]:
+                    self.cfg.set("sound", True)
+        self.rebuild(self.s, self.size())     # refresh the list (and undo the "Add…" selection)
+
     def set_info(self, text):
         self.info_text = text
         lab = getattr(self, "info_label", None)
@@ -708,6 +725,10 @@ class SettingsPanel(QWidget):
                 pass
 
     def _set(self, key, value):
+        if key == "sound_file" and value == "__add__":
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, self._add_sound)     # open the file picker after the menu closes
+            return
         if key == "camera_index" and value == "rescan":
             from PySide6.QtCore import QTimer
             from .vision import list_cameras
